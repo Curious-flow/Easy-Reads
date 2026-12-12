@@ -94,12 +94,12 @@ def find_largest_tex(root_folder):
 
     """
     Finds the largest .tex file in a root folder and its subfolders.
-    Prefers original files over _easy versions.
+    Prefers original files over generated _easy and _formatted versions.
     """
 
     largest_file = None
     largest_size = -1
-    easy_files = {}  # Track _easy files separately
+    easy_files = {}  # Track generated files separately
 
     for dirpath, _, filenames in os.walk(root_folder):
         for f in filenames:
@@ -107,10 +107,13 @@ def find_largest_tex(root_folder):
                 path = os.path.join(dirpath, f)
                 size = os.path.getsize(path)
                 
-                # Check if this is an _easy file
-                if '_easy.tex' in f:
-                    # Store _easy files separately
-                    original_name = f.replace('_easy.tex', '.tex')
+                # Never select a previous output over an available original.
+                generated_suffix = next(
+                    (suffix for suffix in ('_easy.tex', '_formatted.tex')
+                     if f.endswith(suffix)), None,
+                )
+                if generated_suffix:
+                    original_name = f[:-len(generated_suffix)] + '.tex'
                     original_path = os.path.join(dirpath, original_name)
                     if not os.path.exists(original_path):
                         # Only use _easy if original doesn't exist
@@ -121,7 +124,7 @@ def find_largest_tex(root_folder):
                         largest_size = size
                         largest_file = path
 
-    # If no original file found, use largest _easy file
+    # Preserve the generated-only fallback when no original is available.
     if largest_file is None and easy_files:
         largest_file = max(easy_files, key=lambda k: easy_files[k])
         largest_size = easy_files[largest_file]

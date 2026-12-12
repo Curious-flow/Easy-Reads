@@ -32,6 +32,89 @@ SINGLE_COLUMN_GEOMETRY_RESET = r"""
 \newgeometry{left=__MARGIN_IN__in,right=__MARGIN_IN__in,top=1in,bottom=1in}
 """.lstrip("\n")
 
+
+SINGLE_COLUMN_FIGURE_WIDTHS = r"""
+% Preserve ordinary figures' original two-column width, not the wider body.
+\newdimen\EasyReadsOriginalColumnWidth
+\AtBeginDocument{%
+  \global\EasyReadsOriginalColumnWidth=\dimexpr(\textwidth-\columnsep)/2\relax
+}
+\newcommand{\EasyReadsOriginalColumnPlot}[1]{%
+  \begingroup
+  \linewidth=\EasyReadsOriginalColumnWidth
+  \columnwidth=\EasyReadsOriginalColumnWidth
+  \plotone{#1}\par
+  \endgroup
+}
+""".lstrip("\n")
+
+
+def _preserve_single_column_figure_widths(tex):
+    """Freeze supported ordinary graphics' column-relative size references."""
+    active = re.sub(
+        r"\\[\\%{}]|%[^\n]*",
+        lambda m: ' ' * len(m[0]) if m[0].startswith('%') else m[0], tex,
+    )
+    declaration = re.search(
+        r'^[ \t]*\\documentclass(?:\[([^\]]*)\])?\{([^}]+)\}',
+        active, re.MULTILINE,
+    )
+    if not declaration or declaration[2] not in {'aastex631', 'aastex7', 'emulateapj'}:
+        return tex, ''
+    # Keep the definitions on repeated tuning of an already generated file.
+    if r'\EasyReadsOriginalColumnWidth' in active:
+        return tex, SINGLE_COLUMN_FIGURE_WIDTHS
+    original_options = {option.strip() for option in (declaration[1] or '').split(',')}
+    if 'twocolumn' not in original_options:
+        return tex, ''
+
+    edits = []
+    for figure in re.finditer(
+        r'\\begin\{figure\}.*?\\end\{figure\}', active, re.DOTALL,
+    ):
+        body = figure[0]
+        # These journal classes default to full-width appendices. Honor that
+        # and explicit author grid switches instead of halving those figures.
+        original_two_column = True
+        for switch in re.finditer(
+            r'\\(onecolumngrid|twocolumngrid|onecolumn|twocolumn|appendix)\b'
+            r'|\\begin\{appendix\}', active[:figure.start()],
+        ):
+            command = switch[1]
+            if command in {'onecolumngrid', 'onecolumn'}:
+                original_two_column = False
+            elif command in {'twocolumngrid', 'twocolumn'}:
+                original_two_column = True
+            else:
+                original_two_column = 'twocolappendix' in original_options
+        if not original_two_column:
+            continue
+        if re.search(r'\\begin\{(?:subfigure|minipage|wrapfigure)\}|\\subfloat\b', body):
+            print('Figure width unchanged: nested/custom figure needs review')
+            continue
+        for graphic in re.finditer(r'\\includegraphics\*?\[([^\]]*)\]', body):
+            start = figure.start() + graphic.start(1)
+            end = figure.start() + graphic.end(1)
+            options = tex[start:end]
+            # Change only width/height values; retain trim, scale, filenames,
+            # explicit physical sizes and full-text-width references.
+            options = re.sub(
+                r'\b(?:width|height)\s*=\s*[^,]*',
+                lambda m: re.sub(
+                    r'\\(?:columnwidth|linewidth)\b',
+                    lambda _: r'\EasyReadsOriginalColumnWidth', m[0],
+                ), options,
+            )
+            if options != tex[start:end]:
+                edits.append((start, end, options))
+        for plot in re.finditer(r'\\plotone\b', body):
+            edits.append((figure.start() + plot.start(),
+                          figure.start() + plot.end(), r'\EasyReadsOriginalColumnPlot'))
+    for start, end, replacement in reversed(sorted(edits)):
+        tex = tex[:start] + replacement + tex[end:]
+    return tex, SINGLE_COLUMN_FIGURE_WIDTHS if edits else ''
+
+
 def _normalize_pt_value(value) -> str:
     """Return a numeric string for TeX point dimensions (without the 'pt' suffix)."""
     text = str(value).strip()
@@ -143,6 +226,9 @@ def set_tuning_values_newfile(
 
     tex = _repair_mnras_author_footnotes(tex)
     tex = _repair_aastex_longtable_paragraph_cells(tex)
+    figure_widths = ''
+    if single_column:
+        tex, figure_widths = _preserve_single_column_figure_widths(tex)
 
     resolved_base_font_pt = 12 if base_font_pt is None else base_font_pt
     if baseline_pt is None:
@@ -158,6 +244,11 @@ def set_tuning_values_newfile(
         .replace("__BASE_FONT_PT__", base_font_pt_text)
         .replace("__BASELINE_PT__", baseline_pt_text)
     )
+    if figure_widths:
+        tuned_block = tuned_block.replace(
+            '% === END AUTO FONT/FIG TUNING',
+            figure_widths + '% === END AUTO FONT/FIG TUNING',
+        )
 
     block_pattern = re.compile(
         r"(% === BEGIN AUTO FONT/FIG TUNING.*?% === END AUTO FONT/FIG TUNING[^\n]*\n?)",
@@ -202,13 +293,27 @@ def set_tuning_values_newfile(
             new_tex,
         )
         
-        # Add \onecolumn after \begin{document} for all classes
-        new_tex = re.sub(
-            r'^([ \t]*)\\begin\{document\}',
-            r'\1\\begin{document}\n\\onecolumn',
-            new_tex,
-            flags=re.MULTILINE,
-        )
+        if doc_class in {"aastex631", "aastex7", "emulateapj"}:
+            # These classes manage their own column grids and undefine
+            # \onecolumn. Select their native layout before initialization.
+            def native_onecolumn(match):
+                options = [option.strip() for option in (match[2] or '').split(',')
+                           if option.strip() and option.strip() != 'onecolumn']
+                options.append('onecolumn')
+                return match[1] + '[' + ','.join(options) + ']' + match[3]
+
+            new_tex = re.sub(
+                r'(^[ \t]*\\documentclass)(?:\[([^\]]*)\])?(\{[^}]+\})',
+                native_onecolumn, new_tex, count=1, flags=re.MULTILINE,
+            )
+        else:
+            # Preserve existing handling for other journal classes.
+            new_tex = re.sub(
+                r'^([ \t]*)\\begin\{document\}',
+                r'\1\\begin{document}\n\\onecolumn',
+                new_tex,
+                flags=re.MULTILINE,
+            )
         
         print(f"✅ Single column mode applied for {doc_class}")
 
